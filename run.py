@@ -15,7 +15,7 @@ BACKEND_DIR = ROOT / "backend"
 FRONTEND_DIR = ROOT / "frontend"
 DEFAULT_BACKEND_PORT = 8000
 DEFAULT_FRONTEND_PORT = 5173
-GROQ_API_KEY = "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"
+#GROQ_API_KEY = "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"
 GROQ_MODEL = "llama-3.3-70b-versatile"
 COMMON_CHROME_PATHS = [
     "/usr/bin/google-chrome-stable",
