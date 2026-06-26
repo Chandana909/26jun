@@ -19,7 +19,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 from app.agents import prompts
 from app.agents.gemini_client import generate_json
 from app.models import AnchorCompany, CompanyProfile, PeerCompany, PeerDiscoveryResult
-from app.services import yfinance_service
+from app.services import screener_scraper, yfinance_service
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +349,93 @@ def _build_peer_company(ticker: str, sector_tag: str) -> PeerCompany | None:
         revenue_cr=financials.revenue_cr,
         source="yfinance",
     )
+
+
+def _ticker_from_screener_record(record: dict) -> str:
+    """screener.in peer rows don't carry an exchange ticker — derive a
+    short, stable label from the company's screener.in URL (the numeric/
+    alnum company id segment) so PeerCompany.ticker always has *something*
+    displayable, falling back to a slug of the company name."""
+    url = record.get("screener_url") or ""
+    match = re.search(r"/company/([A-Za-z0-9]+)/?", url)
+    if match:
+        return match.group(1).upper()
+    name = record.get("name") or "PEER"
+    slug = re.sub(r"[^A-Z0-9]", "", name.upper())
+    return slug[:12] or "PEER"
+
+
+def discover_peers_from_screener(
+    profile: CompanyProfile, max_peers: int = 6
+) -> tuple[list[PeerCompany], str]:
+    """Builds the peer set directly from screener.in's own "Peer Comparison"
+    table on the target company's page — the same sector/industry peer set
+    screener.in itself computes — instead of an LLM-suggested anchor list.
+    Each peer's EV/EBITDA and EV/Revenue multiple is derived purely from
+    screener.in-scraped figures: enterprise value as market cap + borrowings,
+    EBITDA approximated as sales x OPM% (screener.in's "Operating Profit" is
+    pre-interest/pre-depreciation, i.e. a reasonable EBITDA proxy). No LLM
+    call and no yfinance call happen in this path.
+
+    Returns (peers, detail_message). peers is empty (never an exception) if
+    screener.in had no match or no usable peer table — callers should fall
+    back to discover_peers() in that case rather than treating this as fatal.
+    """
+    sector_tag = profile.nse_sector_tag or _clean_text(profile.sector) or "Unclassified"
+    query = _clean_text(profile.company_name)
+    if not query:
+        return [], "No company name available to look up a Screener.in peer-comparison table."
+
+    result = screener_scraper.scrape_peer_set(query, max_peers=max_peers)
+    if not result.success or not result.peers:
+        return [], result.detail
+
+    peers: list[PeerCompany] = []
+    for record in result.peers:
+        market_cap = record.get("market_cap_cr")
+        debt = record.get("debt_cr")
+        sales = record.get("sales_cr")
+        opm_pct = record.get("opm_pct")
+
+        enterprise_value = (market_cap + (debt or 0.0)) if market_cap is not None else None
+        ebitda_margin = (opm_pct / 100.0) if opm_pct is not None else None
+
+        ev_revenue = None
+        ev_ebitda = None
+        if enterprise_value is not None and sales and sales > 0:
+            ev_revenue = round(enterprise_value / sales, 4)
+            if ebitda_margin and ebitda_margin > 0:
+                ebitda_cr = sales * ebitda_margin
+                if ebitda_cr > 0:
+                    ev_ebitda = round(enterprise_value / ebitda_cr, 4)
+
+        peers.append(
+            PeerCompany(
+                ticker=_ticker_from_screener_record(record),
+                name=record.get("name") or "Unknown",
+                sector_tag=sector_tag,
+                sector=profile.sector,
+                revenue_cr=sales,
+                ev_ebitda=ev_ebitda,
+                ev_revenue=ev_revenue,
+                ebitda_margin=round(ebitda_margin, 4) if ebitda_margin is not None else None,
+                market_cap_cr=market_cap,
+                enterprise_value_cr=round(enterprise_value, 2) if enterprise_value is not None else None,
+                pe_ratio=record.get("pe_ratio"),
+                roce_pct=record.get("roce_pct"),
+                debt_cr=debt,
+                source="screener.in",
+                source_url=record.get("screener_url"),
+                ranking_rationale="Selected by Screener.in's own peer-comparison table (same sector/industry classification).",
+            )
+        )
+
+    usable = [p for p in peers if p.ev_ebitda is not None or p.ev_revenue is not None]
+    detail = (
+        f"Scraped {len(peers)} peer(s) from Screener.in's peer-comparison table for '{query}'; "
+        f"{len(usable)} had enough data (sales + OPM%/borrowings) to derive an EV/EBITDA or EV/Revenue multiple."
+    )
+    return peers, detail
 
 
 def discover_peers(profile: CompanyProfile, website_context: str | None = None) -> PeerDiscoveryResult:

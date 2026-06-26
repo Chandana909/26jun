@@ -1,0 +1,23 @@
+# Secrets — never commit
+backend/.env
+.env
+*.env.local
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node
+node_modules/
+
+# Generated reports / runtime artifacts
+*.pdf
+backend/generated_reports/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

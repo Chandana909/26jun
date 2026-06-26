@@ -19,7 +19,9 @@ Required JSON schema:
   "revenue_cr": number or null,        // annual revenue in INR Crores
   "ebitda_cr": number or null,         // annual EBITDA in INR Crores
   "debt_cr": number or null,           // total outstanding debt in INR Crores (0 if explicitly no debt)
-  "gstin": string or null
+  "gstin": string or null,
+  "revenue_growth_pct": number or null,           // only if the founder volunteers a YoY revenue growth figure
+  "customer_concentration_pct": number or null    // only if founder volunteers % of revenue from top customer/segment
 }}
 
 Conversation so far:
@@ -51,10 +53,11 @@ Return ONLY the message text, no other text.
 """
 
 REPORT_PROMPT = """You are writing a valuation report for an Indian MSME founder. You are given the
-company profile, the real listed peer companies used, and the already-computed valuation numbers below.
-Do NOT recalculate or alter any numbers — narrate them exactly as given, in plain English a founder (not
-a finance professional) can understand. Cite peer companies by name. Explain the methodology briefly,
-mention the private-company discount and why it's applied, and clearly state the verification limitation.
+company profile, the real listed peer companies used, any Screener.in data found, and the
+already-computed valuation numbers below, including a breakdown of every method attempted
+(EV/EBITDA, EV/Revenue, DCF, and an asset-based check) and a breakdown of the illiquidity discount.
+Do NOT recalculate or alter any numbers — narrate them exactly as given, in plain English a founder
+(not a finance professional) can understand. Cite peer companies by name.
 
 Company profile:
 {profile_json}
@@ -65,14 +68,21 @@ Company website reference (if available):
 Peers used (real, live data):
 {peers_json}
 
-Computed valuation (do not change these numbers):
+Computed valuation (do not change these numbers — includes method_results, discount_breakdown,
+screener_snapshot, data_sources, parameters_considered):
 {valuation_json}
 
 Verification status: {verification_note}
 
-Write a clear, well-structured report (use markdown headings) covering: 1) headline valuation range,
-2) how it was calculated, 3) the peer companies used and why, 4) the discount applied and why,
-5) limitations/disclosures (including the verification status). Keep it concise — under 400 words.
+Write a clear, well-structured report (use markdown headings) covering:
+1) Headline valuation range and the single blended estimate.
+2) How each applicable method (EV/EBITDA, EV/Revenue, DCF) arrived at its own number, and how they were
+   blended together with their weights — explain briefly why a method was marked not applicable if any was.
+3) The peer companies used and why, and whether Screener.in data was found for the target company itself.
+4) The illiquidity discount: the base rate for the company's revenue band, and each adjustment
+   (growth, margin, customer concentration, maturity, data confidence) with its direction and size.
+5) Limitations/disclosures (including the verification status and any data source that was attempted but failed).
+Keep it concise — under 500 words.
 """
 
 ANCHOR_COMPANY_PROMPT = """You are helping with peer discovery for a valuation workflow.

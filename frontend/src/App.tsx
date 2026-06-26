@@ -28,27 +28,38 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      <header className="border-b border-gray-200 bg-white px-6 py-4">
-        <h1 className="text-lg font-semibold text-gray-900">MSME Valuation Assistant</h1>
-        <p className="text-sm text-gray-500">Conversational valuation using live listed-peer data</p>
+    <div className="min-h-screen bg-slate-100">
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-5xl items-center gap-3 px-6 py-4">
+          <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
+            MV
+          </div>
+          <div>
+            <h1 className="text-base font-semibold text-slate-900">MSME Valuation Agent</h1>
+            <p className="text-xs text-slate-500">
+              Multi-method valuation (EV/EBITDA, EV/Revenue, DCF) blended with live listed-peer and Screener.in data
+            </p>
+          </div>
+        </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-4 py-6">
-        {error && <p className="text-sm text-red-600">{error}</p>}
+      <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
+        {error && (
+          <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>
+        )}
 
         {!error && !report && sessionId && (
-          <div className="h-[70vh] rounded-xl border border-gray-200 bg-white shadow-sm">
+          <div className="h-[75vh] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
             <ChatWindow sessionId={sessionId} initialMessages={initialMessages} onReportReady={handleReportReady} />
           </div>
         )}
 
-        {report && (
-          <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
-            <ReportView report={report} />
-          </div>
-        )}
+        {report && <ReportView report={report} />}
       </main>
+
+      <footer className="mx-auto max-w-5xl px-6 py-6 text-center text-xs text-slate-400">
+        Estimates only — not a substitute for a certified valuer, chartered accountant, or audited financials.
+      </footer>
     </div>
   )
 }

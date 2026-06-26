@@ -25,7 +25,7 @@ def chat(req: ChatRequest):
     graph_state = {
         "history": [turn.model_dump() for turn in session.history],
         "profile": session.profile.model_dump(),
-        "website_context": None,
+        "website_context": session.website_context,
         "stage": session.stage,
         "assistant_message": "",
         "report": None,
@@ -45,6 +45,7 @@ def chat(req: ChatRequest):
 
     session.profile = session.profile.model_copy(update=result["profile"])
     session.stage = result["stage"]
+    session.website_context = result.get("website_context")
     session.history.append(ChatTurn(role="assistant", content=result["assistant_message"]))
     if result["report"] is not None:
         session.report = result["report"]
