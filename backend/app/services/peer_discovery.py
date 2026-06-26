@@ -12,6 +12,7 @@ import re
 from collections import OrderedDict
 from typing import Iterable
 
+import pandas as pd
 import yfinance as yf
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -74,7 +75,7 @@ def _search_ticker(query: str) -> str | None:
 
 
 def _as_list(value) -> list:
-    if not value:
+    if value is None:
         return []
     if isinstance(value, list):
         return value
@@ -82,6 +83,10 @@ def _as_list(value) -> list:
         return list(value)
     if isinstance(value, dict):
         return list(value.values())
+    if isinstance(value, pd.DataFrame):
+        return list(value.index)
+    if isinstance(value, pd.Series):
+        return list(value.index)
     return list(value) if hasattr(value, "__iter__") and not isinstance(value, str) else [value]
 
 

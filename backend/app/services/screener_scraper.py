@@ -23,6 +23,10 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from urllib.parse import quote_plus, urljoin
+
+import requests
+from bs4 import BeautifulSoup
 
 from app.config import SCREENER_BASE_URL, SCREENER_SEARCH_TIMEOUT_SECONDS
 
@@ -71,9 +75,13 @@ def _make_driver():
     so environments without a Chrome binary (CI, plain unit-test runners,
     this sandbox) can still import this module without crashing at import
     time — only calling scrape_company() requires a real browser."""
+    import os
     import undetected_chromedriver as uc
 
     opts = uc.ChromeOptions()
+    binary_location = os.environ.get("CHROME_BINARY") or os.environ.get("CHROME_BIN")
+    if binary_location:
+        opts.binary_location = binary_location
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
@@ -243,14 +251,164 @@ def _extract_growth_and_quality(driver) -> dict:
     return found
 
 
-# --------------------------------------------------------------------------
-# Peer comparison: screener.in computes its own same-sector peer set and
-# shows it right on the company's page (the "Peer Comparison" table). This
-# is the real peer set requested instead of an LLM-suggested anchor list —
-# we read screener.in's table directly, then visit each peer's own page to
-# pull the extra figures (sales, OPM%, borrowings) needed to derive an
-# EV/EBITDA and EV/Revenue multiple purely from screener.in data.
-# --------------------------------------------------------------------------
+def _search_company_via_api(query: str) -> tuple[str | None, str] | None:
+    try:
+        api_url = urljoin(SCREENER_BASE_URL, f"/api/company/search/?q={quote_plus(query)}")
+        response = requests.get(api_url, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, list) or not data:
+            return None
+        first = data[0]
+        matched_name = (first.get("name") or "").strip() or None
+        relative_url = first.get("url")
+        if not relative_url:
+            return None
+        return matched_name, urljoin(SCREENER_BASE_URL, relative_url)
+    except Exception as exc:
+        logger.debug("Screener.in API search failed for %s: %s", query, exc)
+        return None
+
+
+def _fetch_screener_page_text(url: str) -> str | None:
+    try:
+        response = requests.get(url, timeout=20)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        return soup.get_text(separator="\n")
+    except Exception as exc:
+        logger.warning("Failed to fetch Screener.in page %s: %s", url, exc)
+        return None
+
+
+def _scrape_company_page_by_url(url: str, matched_name: str | None) -> ScreenerScrapeResult:
+    page_text = _fetch_screener_page_text(url)
+    if not page_text:
+        return ScreenerScrapeResult(
+            success=False,
+            matched_company_name=matched_name,
+            screener_url=url,
+            detail=f"Failed to load Screener.in page at {url}.",
+        )
+
+    fields: dict = {}
+    fields.update(_extract_quick_ratios_from_text(page_text))
+    fields.update(_extract_growth_and_quality_from_text(page_text))
+
+    if not fields:
+        return ScreenerScrapeResult(
+            success=False,
+            matched_company_name=matched_name,
+            screener_url=url,
+            detail=(
+                "Matched a Screener.in page but could not extract any ratio fields from it "
+                "(page layout may have changed)."
+            ),
+        )
+
+    return ScreenerScrapeResult(
+        success=True,
+        matched_company_name=matched_name,
+        screener_url=url,
+        fields=fields,
+        fields_found=sorted(fields.keys()),
+        detail=f"Matched '{matched_name or url}' on Screener.in and extracted {len(fields)} field(s).",
+    )
+
+
+def _extract_quick_ratios_from_text(body_text: str) -> dict:
+    class _TextDriver:
+        def __init__(self, text: str):
+            self._text = text
+
+        def find_element(self, by, value):
+            if by == "tag name" and value == "body":
+                return type("_StubElement", (), {"text": self._text})()
+            raise ValueError(f"Unsupported selector: {by}={value}")
+
+    return _extract_quick_ratios(_TextDriver(body_text))
+
+
+def _extract_growth_and_quality_from_text(body_text: str) -> dict:
+    class _TextDriver:
+        def __init__(self, text: str):
+            self._text = text
+
+        def find_element(self, by, value):
+            if by == "tag name" and value == "body":
+                return type("_StubElement", (), {"text": self._text})()
+            raise ValueError(f"Unsupported selector: {by}={value}")
+
+    return _extract_growth_and_quality(_TextDriver(body_text))
+
+
+def _extract_peer_rows_from_html(html: str) -> list[dict]:
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.select_one("table[data-page-results], table")
+    if table is None:
+        return []
+
+    header_cells = table.select("thead th") or table.select("th")
+    headers = [cell.get_text(strip=True).lower() for cell in header_cells]
+    column_for_index: dict[int, str] = {}
+    for idx, header in enumerate(headers):
+        for key, aliases in _PEER_TABLE_COLUMN_ALIASES.items():
+            if any(alias in header for alias in aliases):
+                column_for_index[idx] = key
+                break
+
+    if "name" not in column_for_index.values():
+        return []
+
+    rows = []
+    body_rows = table.select("tbody tr") or table.select("tr")[1:]
+    for row in body_rows:
+        cells = row.select("td")
+        if not cells:
+            continue
+        record: dict = {}
+        for idx, cell in enumerate(cells):
+            key = column_for_index.get(idx)
+            if not key:
+                continue
+            if key == "name":
+                record["name"] = cell.get_text(strip=True)
+                link = cell.select_one("a[href]")
+                if link and link["href"]:
+                    record["screener_url"] = urljoin(SCREENER_BASE_URL, link["href"])
+            else:
+                value = _parse_number(cell.get_text())
+                if value is not None:
+                    record[key] = value
+        if record.get("name"):
+            rows.append(record)
+    return rows
+
+
+def _latest_value_for_row_label_lines(lines: list[str], label: str, max_scan: int = 12) -> float | None:
+    for i, line in enumerate(lines):
+        if line.strip().lower() == label.lower():
+            values: list[float] = []
+            for j in range(i + 1, min(i + 1 + max_scan, len(lines))):
+                value = _parse_number(lines[j])
+                if value is None:
+                    break
+                values.append(value)
+            if values:
+                return values[-1]
+    return None
+
+
+def _extract_financial_rows_from_text(body_text: str) -> dict:
+    lines = [line.strip() for line in body_text.splitlines() if line.strip()]
+    sales = _latest_value_for_row_label_lines(lines, "Sales")
+    borrowings = _latest_value_for_row_label_lines(lines, "Borrowings")
+    found: dict = {}
+    if sales is not None:
+        found["sales_cr"] = sales
+    if borrowings is not None:
+        found["debt_cr"] = borrowings
+    return found
 
 _PEER_TABLE_COLUMN_ALIASES: dict[str, list[str]] = {
     "name": ["name"],
@@ -419,131 +577,124 @@ def scrape_peer_set(query: str, max_peers: int = 6) -> ScreenerPeerSetResult:
         return ScreenerPeerSetResult(success=False, detail="No company name provided to search for.")
 
     driver = None
-    try:
-        driver = _make_driver()
-    except Exception as exc:
-        logger.warning("Could not start headless Chrome for Screener.in peer scrape: %s", exc)
+    search_result = _search_company_via_api(query)
+    if search_result is None:
         return ScreenerPeerSetResult(
             success=False,
-            detail=f"Headless browser unavailable in this environment ({exc}); Screener.in peer data skipped.",
+            detail=f"No Screener.in company page could be matched for '{query}' via API search.",
         )
 
-    try:
-        matched_name, url = _search_and_open_company_page(driver, query)
-        if not url:
-            return ScreenerPeerSetResult(
-                success=False,
-                detail=f"No Screener.in company page could be matched for '{query}', so its peer-comparison "
-                "table could not be read.",
-            )
+    matched_name, url = search_result
+    company_id = None
+    if "/company/" in url:
+        company_id = url.rstrip("/").split("/company/")[-1].split("/")[0]
 
-        peer_rows = _extract_peer_comparison(driver)
-        if not peer_rows:
-            return ScreenerPeerSetResult(
-                success=False,
-                target_matched_name=matched_name,
-                target_url=url,
-                detail="Matched a Screener.in page but found no 'Peer Comparison' table on it "
-                "(or its layout has changed).",
-            )
+    peers_html = None
+    if company_id:
+        try:
+            peers_url = urljoin(SCREENER_BASE_URL, f"/api/company/{company_id}/peers/")
+            response = requests.get(peers_url, timeout=20)
+            response.raise_for_status()
+            peers_html = response.text
+        except Exception as exc:
+            logger.warning("Failed to load Screener.in peer table for %s: %s", query, exc)
 
-        peer_rows.sort(key=lambda r: r.get("market_cap_cr") or 0.0, reverse=True)
-        selected_rows = peer_rows[:max_peers]
-
-        enriched: list[dict] = []
-        for row in selected_rows:
-            record = dict(row)
-            peer_url = row.get("screener_url")
-            if peer_url:
-                try:
-                    driver.get(peer_url)
-                    record.update(_extract_quick_ratios(driver))
-                    record.update(_extract_growth_and_quality(driver))
-                    record.update(_extract_financial_rows(driver))
-                except Exception as exc:
-                    logger.warning("Could not enrich Screener.in peer %s: %s", peer_url, exc)
-            enriched.append(record)
-
-        n_enriched = sum(1 for r in enriched if r.get("sales_cr") is not None)
+    if not peers_html:
         return ScreenerPeerSetResult(
-            success=True,
+            success=False,
             target_matched_name=matched_name,
             target_url=url,
-            peers=enriched,
             detail=(
-                f"Read {len(peer_rows)} row(s) from '{matched_name or query}'s Screener.in peer-comparison "
-                f"table; visited {len(selected_rows)} peer page(s) and fully enriched {n_enriched} of them "
-                "with sales/OPM/borrowings data."
+                f"Matched a Screener.in page for '{query}', but could not load its peer-comparison table "
+                "for parsing."
             ),
         )
-    except Exception as exc:
-        logger.warning("Screener.in peer-set scrape failed for %s: %s", query, exc)
-        return ScreenerPeerSetResult(success=False, detail=f"Screener.in peer-set scrape failed: {exc}")
-    finally:
-        try:
-            if driver is not None:
-                driver.quit()
-        except Exception:
-            pass
+
+    peer_rows = _extract_peer_rows_from_html(peers_html)
+    if not peer_rows:
+        return ScreenerPeerSetResult(
+            success=False,
+            target_matched_name=matched_name,
+            target_url=url,
+            detail=(
+                "Matched a Screener.in page but found no peer rows in its peer-comparison table "
+                "(or the table layout has changed)."
+            ),
+        )
+
+    peer_rows.sort(key=lambda r: r.get("market_cap_cr") or 0.0, reverse=True)
+    selected_rows = peer_rows[:max_peers]
+
+    enriched: list[dict] = []
+    for row in selected_rows:
+        record = dict(row)
+        peer_url = row.get("screener_url")
+        if peer_url:
+            page_text = _fetch_screener_page_text(peer_url)
+            if page_text:
+                record.update(_extract_quick_ratios_from_text(page_text))
+                record.update(_extract_growth_and_quality_from_text(page_text))
+                record.update(_extract_financial_rows_from_text(page_text))
+        enriched.append(record)
+
+    n_enriched = sum(1 for r in enriched if r.get("sales_cr") is not None)
+    return ScreenerPeerSetResult(
+        success=True,
+        target_matched_name=matched_name,
+        target_url=url,
+        peers=enriched,
+        detail=(
+            f"Read {len(peer_rows)} row(s) from '{matched_name or query}'s Screener.in peer-comparison "
+            f"table; visited {len(selected_rows)} peer page(s) and fully enriched {n_enriched} of them "
+            "with sales/OPM/borrowings data."
+        ),
+    )
 
 
 def scrape_company(query: str) -> ScreenerScrapeResult:
-    """Search screener.in for `query` (company name, optionally with city/
-    sector appended for disambiguation) and scrape whatever ratio/financial
-    fields are findable on its company page. Always returns a result object;
-    never raises. success=True means a company page was matched AND at least
-    one field was extracted from it — a match with zero usable fields is
-    reported as success=False with detail explaining that."""
+    """Search screener.in for `query` and collect ratio/financial fields.
+
+    This function prefers a fast JSON search API path for the search step,
+    then falls back to browser automation only for page-content scraping when
+    necessary. The result object is always returned; the method never raises.
+    """
     query = (query or "").strip()
     if not query:
         return ScreenerScrapeResult(success=False, detail="No company name provided to search for.")
 
-    driver = None
-    try:
-        driver = _make_driver()
-    except Exception as exc:
-        logger.warning("Could not start headless Chrome for Screener.in scrape: %s", exc)
-        return ScreenerScrapeResult(
-            success=False,
-            detail=f"Headless browser unavailable in this environment ({exc}); Screener.in data skipped.",
-        )
+    search_result = _search_company_via_api(query)
+    if search_result is None:
+        # Browser path only if the API search isn't available or fails.
+        driver = None
+        try:
+            driver = _make_driver()
+        except Exception as exc:
+            logger.warning("Could not start headless Chrome for Screener.in scrape: %s", exc)
+            return ScreenerScrapeResult(
+                success=False,
+                detail=f"Headless browser unavailable in this environment ({exc}); Screener.in data skipped.",
+            )
 
-    try:
-        matched_name, url = _search_and_open_company_page(driver, query)
+        try:
+            matched_name, url = _search_and_open_company_page(driver, query)
+        except Exception as exc:
+            logger.warning("Screener.in browser search failed for %s: %s", query, exc)
+            return ScreenerScrapeResult(success=False, detail=f"Browser search failed: {exc}")
+
+        finally:
+            try:
+                if driver is not None:
+                    driver.quit()
+            except Exception:
+                pass
+
         if not url:
             return ScreenerScrapeResult(
                 success=False,
                 matched_company_name=matched_name,
                 detail=f"No Screener.in company page could be matched for '{query}'.",
             )
+    else:
+        matched_name, url = search_result
 
-        fields: dict = {}
-        fields.update(_extract_quick_ratios(driver))
-        fields.update(_extract_growth_and_quality(driver))
-
-        if not fields:
-            return ScreenerScrapeResult(
-                success=False,
-                matched_company_name=matched_name,
-                screener_url=url,
-                detail="Matched a Screener.in page but could not extract any ratio fields from it "
-                "(page layout may have changed).",
-            )
-
-        return ScreenerScrapeResult(
-            success=True,
-            matched_company_name=matched_name,
-            screener_url=url,
-            fields=fields,
-            fields_found=sorted(fields.keys()),
-            detail=f"Matched '{matched_name or query}' on Screener.in and extracted {len(fields)} field(s).",
-        )
-    except Exception as exc:
-        logger.warning("Screener.in scrape failed for %s: %s", query, exc)
-        return ScreenerScrapeResult(success=False, detail=f"Screener.in scrape failed: {exc}")
-    finally:
-        try:
-            if driver is not None:
-                driver.quit()
-        except Exception:
-            pass
+    return _scrape_company_page_by_url(url, matched_name)

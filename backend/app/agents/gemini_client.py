@@ -13,7 +13,9 @@ _client = OpenAI(
 
 def _ensure_api_key() -> None:
     if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY is not set. Add it in backend/.env before starting the backend.")
+        raise QuotaExceededError(
+            "GROQ_API_KEY is not set. Add it in backend/.env before starting the backend."
+        )
 
 
 class QuotaExceededError(Exception):
