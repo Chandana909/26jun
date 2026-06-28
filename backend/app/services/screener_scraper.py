@@ -168,11 +168,17 @@ def _extract_quick_ratios(driver) -> dict:
     for key, labels, _is_pct in _RATIO_LABELS:
         for i, line in enumerate(lower_lines):
             if any(label in line for label in labels):
-                # The value is often on the same line ("Market Cap 1,234 Cr.")
-                # or the very next line, depending on layout.
-                value = _parse_number(lines[i])
-                if value is None and i + 1 < len(lines):
-                    value = _parse_number(lines[i + 1])
+                # The value is usually on the same line ("Stock P/E 14.5") or
+                # within the next couple of lines. Currency-denominated
+                # fields (Market Cap, Current Price, Book Value, Face Value)
+                # render as three separate lines — label, then a lone "₹"
+                # line, then the number — so a lone-symbol line must be
+                # skipped rather than treated as "no value found here".
+                value = None
+                for j in range(i, min(i + 3, len(lines))):
+                    value = _parse_number(lines[j])
+                    if value is not None:
+                        break
                 if value is not None:
                     found[key] = value
                 break
@@ -281,6 +287,25 @@ def _fetch_screener_page_text(url: str) -> str | None:
         return None
 
 
+_WAREHOUSE_ID_RE = re.compile(r'data-warehouse-id="(\d+)"')
+
+
+def _fetch_warehouse_id(url: str) -> str | None:
+    """The peers/quick-ratios AJAX endpoints key off a numeric "warehouse
+    id" embedded as a data attribute on the company page's #company-info
+    element — distinct from both the ticker slug in the URL and the
+    numeric "id" the search API returns. There is no way to derive it
+    without loading the company page itself."""
+    try:
+        response = requests.get(url, timeout=20)
+        response.raise_for_status()
+        match = _WAREHOUSE_ID_RE.search(response.text)
+        return match.group(1) if match else None
+    except Exception as exc:
+        logger.warning("Failed to fetch Screener.in warehouse id from %s: %s", url, exc)
+        return None
+
+
 def _scrape_company_page_by_url(url: str, matched_name: str | None) -> ScreenerScrapeResult:
     page_text = _fetch_screener_page_text(url)
     if not page_text:
@@ -385,15 +410,56 @@ def _extract_peer_rows_from_html(html: str) -> list[dict]:
     return rows
 
 
-def _latest_value_for_row_label_lines(lines: list[str], label: str, max_scan: int = 12) -> float | None:
+def _annual_section_start(lines: list[str]) -> int:
+    """The "Sales" and "Borrowings" row labels are ambiguous on their own —
+    they appear verbatim in both the Quarterly Results table and the annual
+    Profit & Loss / Balance Sheet tables further down the same page, with
+    nothing on the label line itself to tell them apart. Returns the line
+    index of the annual "Profit & Loss" section header (the one that comes
+    after "Quarterly Results", since "Profit & Loss" alone also appears
+    earlier as a plain nav link) so callers can restrict their search to
+    annual rows only. Falls back to 0 (search the whole page) if the
+    expected section headers aren't found — degrades to the old ambiguous
+    behaviour rather than failing outright."""
+    quarterly_idx = None
     for i, line in enumerate(lines):
+        if line.strip().lower() == "quarterly results":
+            quarterly_idx = i
+            break
+
+    search_from = quarterly_idx + 1 if quarterly_idx is not None else 0
+    for i in range(search_from, len(lines)):
+        if lines[i].strip().lower() == "profit & loss":
+            return i
+    return 0
+
+
+def _latest_value_for_row_label_lines(
+    lines: list[str], label: str, max_scan: int = 12, start_index: int = 0, max_leading_skip: int = 3
+) -> float | None:
+    for i in range(start_index, len(lines)):
+        line = lines[i]
         if line.strip().lower() == label.lower():
             values: list[float] = []
-            for j in range(i + 1, min(i + 1 + max_scan, len(lines))):
+            skipped = 0
+            j = i + 1
+            while j < len(lines) and len(values) < max_scan:
                 value = _parse_number(lines[j])
                 if value is None:
-                    break
+                    # A row-expand "+" icon sits between the label and its
+                    # first number; skip a bounded number of such leading
+                    # filler lines without spending the value budget on
+                    # them, but a non-number after numbers have started
+                    # means the row (and its year-over-year run) has ended.
+                    if values:
+                        break
+                    skipped += 1
+                    if skipped > max_leading_skip:
+                        break
+                    j += 1
+                    continue
                 values.append(value)
+                j += 1
             if values:
                 return values[-1]
     return None
@@ -401,8 +467,9 @@ def _latest_value_for_row_label_lines(lines: list[str], label: str, max_scan: in
 
 def _extract_financial_rows_from_text(body_text: str) -> dict:
     lines = [line.strip() for line in body_text.splitlines() if line.strip()]
-    sales = _latest_value_for_row_label_lines(lines, "Sales")
-    borrowings = _latest_value_for_row_label_lines(lines, "Borrowings")
+    annual_start = _annual_section_start(lines)
+    sales = _latest_value_for_row_label_lines(lines, "Sales", start_index=annual_start)
+    borrowings = _latest_value_for_row_label_lines(lines, "Borrowings", start_index=annual_start)
     found: dict = {}
     if sales is not None:
         found["sales_cr"] = sales
@@ -505,7 +572,9 @@ def _extract_peer_comparison(driver) -> list[dict]:
     return peers
 
 
-def _latest_value_for_row_label(lines: list[str], label: str, max_scan: int = 12) -> float | None:
+def _latest_value_for_row_label(
+    lines: list[str], label: str, max_scan: int = 12, start_index: int = 0, max_leading_skip: int = 3
+) -> float | None:
     """Reads an annual-table row rendered as the label on its own line
     followed by one numeric cell per year, oldest first:
         Sales
@@ -517,15 +586,33 @@ def _latest_value_for_row_label(lines: list[str], label: str, max_scan: int = 12
     Returns the LAST number in that consecutive run — the most recent year.
     Exact-matches the label text (not a substring) specifically to avoid
     colliding with similarly-worded columns elsewhere on the same page, e.g.
-    "Sales Qtr" inside the peer-comparison table."""
-    for i, line in enumerate(lines):
+    "Sales Qtr" inside the peer-comparison table. The exact label "Sales"
+    also appears verbatim in the Quarterly Results table above the annual
+    one, with nothing on the label line to distinguish them — callers must
+    pass start_index (see _annual_section_start) to skip past it. A
+    row-expand "+" icon sits between the label and its first number; such
+    leading filler lines are skipped (up to max_leading_skip) without
+    spending the max_scan value budget, so the true latest-year figure
+    isn't dropped off the end of the scan window. A non-number is only
+    treated as the end of the row once numbers have actually started."""
+    for i in range(start_index, len(lines)):
+        line = lines[i]
         if line.strip().lower() == label.lower():
             values: list[float] = []
-            for j in range(i + 1, min(i + 1 + max_scan, len(lines))):
+            skipped = 0
+            j = i + 1
+            while j < len(lines) and len(values) < max_scan:
                 value = _parse_number(lines[j])
                 if value is None:
-                    break
+                    if values:
+                        break
+                    skipped += 1
+                    if skipped > max_leading_skip:
+                        break
+                    j += 1
+                    continue
                 values.append(value)
+                j += 1
             if values:
                 return values[-1]
     return None
@@ -542,9 +629,10 @@ def _extract_financial_rows(driver) -> dict:
     except Exception:
         return found
     lines = [line.strip() for line in body_text.splitlines() if line.strip()]
+    annual_start = _annual_section_start(lines)
 
-    sales = _latest_value_for_row_label(lines, "Sales")
-    borrowings = _latest_value_for_row_label(lines, "Borrowings")
+    sales = _latest_value_for_row_label(lines, "Sales", start_index=annual_start)
+    borrowings = _latest_value_for_row_label(lines, "Borrowings", start_index=annual_start)
     if sales is not None:
         found["sales_cr"] = sales
     if borrowings is not None:
@@ -585,14 +673,12 @@ def scrape_peer_set(query: str, max_peers: int = 6) -> ScreenerPeerSetResult:
         )
 
     matched_name, url = search_result
-    company_id = None
-    if "/company/" in url:
-        company_id = url.rstrip("/").split("/company/")[-1].split("/")[0]
+    warehouse_id = _fetch_warehouse_id(url)
 
     peers_html = None
-    if company_id:
+    if warehouse_id:
         try:
-            peers_url = urljoin(SCREENER_BASE_URL, f"/api/company/{company_id}/peers/")
+            peers_url = urljoin(SCREENER_BASE_URL, f"/api/company/{warehouse_id}/peers/")
             response = requests.get(peers_url, timeout=20)
             response.raise_for_status()
             peers_html = response.text
